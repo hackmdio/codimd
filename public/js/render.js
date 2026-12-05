@@ -38,6 +38,9 @@ var filterXSSOptions = {
   allowCommentTag: true,
   whiteList: whiteList,
   escapeHtml: function (html) {
+    if (html.indexOf('<') === -1 && html.indexOf('>') === -1) {
+      return html
+    }
     // allow html comment in multiple lines
     return html.replace(/<(?!!--)/g, '&lt;').replace(/-->/g, '__HTML_COMMENT_END__').replace(/>/g, '&gt;').replace(/__HTML_COMMENT_END__/g, '-->')
   },
@@ -60,15 +63,17 @@ var filterXSSOptions = {
   },
   onIgnoreTagAttr: function (tag, name, value, isWhiteAttr) {
     // allow attr start with 'data-' or in the whiteListAttr
-    if (name.substr(0, 5) === 'data-' || window.whiteListAttr.indexOf(name) !== -1) {
+    if (name.startsWith('data-') || window.whiteListAttr.indexOf(name) !== -1) {
       // escape its value using built-in escapeAttrValue function
       return name + '="' + filterXSS.escapeAttrValue(value) + '"'
     }
   }
 }
 
+var xssFilter = new filterXSS.FilterXSS(filterXSSOptions)
+
 function preventXSS (html) {
-  return filterXSS(html, filterXSSOptions)
+  return xssFilter.process(html)
 }
 window.preventXSS = preventXSS
 
