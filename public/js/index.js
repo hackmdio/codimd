@@ -52,10 +52,21 @@ import {
   renderTitle,
   scrollToHash,
   smoothHashScroll,
+  updateContinueLineNumbers,
   updateLastChange,
   updateLastChangeUser,
   updateOwner
 } from './extra'
+
+import {
+  partitionMarkdownTokens,
+  hasUnbalancedHtmlBlock,
+  normalizeBlockKey,
+  getBlockStartLine,
+  blockHasTokenType,
+  computeBlockDiff,
+  shiftElementDataLines
+} from './lib/markdown/blockDiff'
 
 import {
   clearMap,
@@ -472,11 +483,21 @@ $(document).ready(function () {
   })
 })
 // when page resize
+let resizeRaf = null
 $(window).resize(function () {
-  checkLayout()
-  checkEditorStyle()
-  checkTocStyle()
-  checkCursorMenu()
+  if (!resizeRaf) {
+    resizeRaf = window.requestAnimationFrame(function () {
+      resizeRaf = null
+      checkLayout()
+      if (appState.currentMode !== modeType.view) {
+        checkEditorStyle()
+        checkCursorMenu()
+      }
+      if (appState.currentMode !== modeType.edit) {
+        checkTocStyle()
+      }
+    })
+  }
   windowResize()
 })
 // when page unload
@@ -503,33 +524,32 @@ var windowResize = _.debounce(windowResizeInner, windowResizeDebounce)
 function windowResizeInner (callback) {
   checkLayout()
   checkResponsive()
-  checkEditorStyle()
-  checkTocStyle()
-  checkCursorMenu()
+  if (appState.currentMode !== modeType.view) {
+    checkEditorStyle()
+    checkCursorMenu()
+  }
+  if (appState.currentMode !== modeType.edit) {
+    checkTocStyle()
+  }
   // refresh editor
   if (window.loaded) {
-    if (editor.getOption('scrollbarStyle') === 'native') {
-      setTimeout(function () {
-        clearMap()
-        autoSyncscroll()
-        updateScrollspy()
-        if (callback && typeof callback === 'function') { callback() }
-      }, 1)
-    } else {
-      // force it load all docs at once to prevent scroll knob blink
-      editor.setOption('viewportMargin', Infinity)
-      setTimeout(function () {
-        clearMap()
-        autoSyncscroll()
+    setTimeout(function () {
+      if (appState.currentMode !== modeType.view && editor.getOption('viewportMargin') !== viewportMargin) {
         editor.setOption('viewportMargin', viewportMargin)
+      }
+      clearMap()
+      autoSyncscroll()
+      if (appState.currentMode !== modeType.view) {
         // add or update user cursors
         for (var i = 0; i < onlineUsers.length; i++) {
           if (onlineUsers[i].id !== personalInfo.id) { buildCursor(onlineUsers[i]) }
         }
+      }
+      if (appState.currentMode !== modeType.edit) {
         updateScrollspy()
-        if (callback && typeof callback === 'function') { callback() }
-      }, 1)
-    }
+      }
+      if (callback && typeof callback === 'function') { callback() }
+    }, 1)
   }
 }
 
@@ -544,10 +564,11 @@ function editorHasFocus () {
 
 // 768-792px have a gap
 function checkResponsive () {
-  visibleXS = $('.visible-xs').is(':visible')
-  visibleSM = $('.visible-sm').is(':visible')
-  visibleMD = $('.visible-md').is(':visible')
-  visibleLG = $('.visible-lg').is(':visible')
+  const width = window.innerWidth
+  visibleXS = width < 768
+  visibleSM = width >= 768 && width < 992
+  visibleMD = width >= 992 && width < 1200
+  visibleLG = width >= 1200
 
   if (visibleXS && appState.currentMode === modeType.both) {
     if (editorHasFocus()) { changeMode(modeType.edit) } else { changeMode(modeType.view) }
@@ -588,9 +609,6 @@ function checkEditorStyle () {
           e.stopPropagation()
         })
       },
-      start: function (e) {
-        editor.setOption('viewportMargin', Infinity)
-      },
       resize: function (e) {
         ui.area.resize.syncToggle.stop(true, true).show()
         checkTocStyle()
@@ -600,7 +618,6 @@ function checkEditorStyle () {
         // workaround that scroll event bindings
         window.preventSyncScrollToView = 2
         window.preventSyncScrollToEdit = true
-        editor.setOption('viewportMargin', viewportMargin)
         if (editorHasFocus()) {
           windowResizeInner(function () {
             ui.area.codemirrorScroll.scroll()
@@ -745,6 +762,7 @@ function toggleMode () {
 }
 
 var lastMode = null
+var foldGutterInitialized = false
 
 function changeMode (type) {
   // lock navbar to prevent it hide after changeMode
@@ -760,6 +778,7 @@ function changeMode (type) {
   ui.area.edit.removeClass(responsiveClass)
   ui.area.view.removeClass(scrollClass)
   ui.area.view.removeClass(responsiveClass)
+  var refreshedInModeSwitch = false
   switch (appState.currentMode) {
     case modeType.edit:
       ui.area.edit.show()
@@ -767,6 +786,7 @@ function changeMode (type) {
       if (!editShown) {
         editor.refresh()
         editShown = true
+        refreshedInModeSwitch = true
       }
       break
     case modeType.view:
@@ -796,9 +816,15 @@ function changeMode (type) {
     if (!editorInstance.toolBar) {
       editorInstance.addToolBar()
     }
-    // work around foldGutter might not init properly
-    editor.setOption('foldGutter', false)
-    editor.setOption('foldGutter', true)
+    // work around foldGutter might not init properly on initial show
+    if (!foldGutterInitialized) {
+      editor.setOption('foldGutter', false)
+      editor.setOption('foldGutter', true)
+      foldGutterInitialized = true
+    }
+    if (authorshipDirty) {
+      updateAuthorship()
+    }
   } else {
     ui.toolbar.uploadImage.fadeOut()
   }
@@ -840,25 +866,27 @@ function changeMode (type) {
     window.preventSyncScrollToEdit = false
   }
 
-  if (lastMode !== modeType.edit && appState.currentMode === modeType.edit) {
+  if (!refreshedInModeSwitch && lastMode !== modeType.edit && appState.currentMode === modeType.edit) {
     editor.refresh()
   }
 
-  $(document.body).scrollspy('refresh')
-  ui.area.view.scrollspy('refresh')
+  if (appState.currentMode !== modeType.edit) {
+    $(document.body).scrollspy('refresh')
+    ui.area.view.scrollspy('refresh')
+  }
 
   ui.toolbar.both.removeClass('active')
   ui.toolbar.edit.removeClass('active')
   ui.toolbar.view.removeClass('active')
   var modeIcon = ui.toolbar.mode.find('i')
   modeIcon.removeClass('fa-pencil').removeClass('fa-eye')
-  if (ui.area.edit.is(':visible') && ui.area.view.is(':visible')) { // both
+  if (appState.currentMode === modeType.both) { // both
     ui.toolbar.both.addClass('active')
     modeIcon.addClass('fa-eye')
-  } else if (ui.area.edit.is(':visible')) { // edit
+  } else if (appState.currentMode === modeType.edit) { // edit
     ui.toolbar.edit.addClass('active')
     modeIcon.addClass('fa-eye')
-  } else if (ui.area.view.is(':visible')) { // view
+  } else if (appState.currentMode === modeType.view) { // view
     ui.toolbar.view.addClass('active')
     modeIcon.addClass('fa-pencil')
   }
@@ -1301,7 +1329,36 @@ window.scrollToBottom = scrollToBottom
 
 var enoughForAffixToc = true
 
-// scrollspy
+// scrollspy & affix throttling
+function throttleAffix () {
+  const affix = ui.toc.affix.data('bs.affix')
+  if (!affix || affix._codimdThrottled) return
+  affix._codimdThrottled = true
+  affix.$target
+    .off('scroll.bs.affix.data-api')
+    .on('scroll.bs.affix.data-api', _.throttle(affix.checkPosition.bind(affix), 150))
+}
+$(window).on('load', throttleAffix)
+
+function throttleScrollspy ($el) {
+  const spy = $el.data('bs.scrollspy')
+  if (!spy || spy._codimdThrottled) return
+  spy._codimdThrottled = true
+  const origRefresh = spy.refresh.bind(spy)
+  const debouncedRefresh = _.debounce(origRefresh, 300)
+  spy._forceRefresh = origRefresh
+  spy.refresh = function () {
+    this.scrollHeight = this.getScrollHeight()
+    debouncedRefresh()
+  }
+  spy.clear = function () {
+    $(this.options.target).find('.active').removeClass('active')
+  }
+  spy.$scrollElement
+    .off('scroll.bs.scrollspy')
+    .on('scroll.bs.scrollspy', _.throttle(spy.process.bind(spy), 100))
+}
+
 function generateScrollspy () {
   $(document.body).scrollspy({
     target: '.scrollspy-body'
@@ -1309,8 +1366,13 @@ function generateScrollspy () {
   ui.area.view.scrollspy({
     target: '.scrollspy-view'
   })
-  $(document.body).scrollspy('refresh')
-  ui.area.view.scrollspy('refresh')
+  throttleScrollspy($(document.body))
+  throttleScrollspy(ui.area.view)
+  throttleAffix()
+  const bodySpy = $(document.body).data('bs.scrollspy')
+  const viewSpy = ui.area.view.data('bs.scrollspy')
+  if (bodySpy && bodySpy._forceRefresh) bodySpy._forceRefresh()
+  if (viewSpy && viewSpy._forceRefresh) viewSpy._forceRefresh()
   if (enoughForAffixToc) {
     ui.toc.toc.hide()
     ui.toc.affix.show()
@@ -1766,6 +1828,7 @@ socket.on('version', function (data) {
 })
 var authors = []
 var authorship = []
+var authorshipDirty = false
 var authorMarks = {} // temp variable
 var addTextMarkers = [] // temp variable
 function updateInfo (data) {
@@ -1832,35 +1895,70 @@ var addStyleRule = (function () {
   }
 }())
 function updateAuthorshipInner () {
+  // defer while editor is hidden in view-only mode
+  if (appState.currentMode === modeType.view) {
+    authorshipDirty = true
+    return
+  }
   // ignore when ot not synced yet
   if (havePendingOperation()) return
+  authorshipDirty = false
   authorMarks = {}
+
+  // Build O(N) line start offsets once instead of O(N) posFromIndex per span
+  const lineStarts = []
+  const lineLengths = []
+  let totalOffset = 0
+  editor.eachLine(function (line) {
+    lineStarts.push(totalOffset)
+    const len = line.text.length
+    lineLengths.push(len)
+    totalOffset += len + 1
+  })
+  const lineCount = lineStarts.length
+  const fastPosFromIndex = function (idx) {
+    if (lineCount === 0 || idx <= 0) return { line: 0, ch: 0 }
+    let lo = 0
+    let hi = lineCount - 1
+    let ans = 0
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1
+      if (lineStarts[mid] <= idx) {
+        ans = mid
+        lo = mid + 1
+      } else {
+        hi = mid - 1
+      }
+    }
+    return { line: ans, ch: Math.min(idx - lineStarts[ans], lineLengths[ans]) }
+  }
+
   for (let i = 0; i < authorship.length; i++) {
     var atom = authorship[i]
     const author = authors[atom[0]]
     if (author) {
-      var prePos = editor.posFromIndex(atom[1])
-      var preLine = editor.getLine(prePos.line)
-      var postPos = editor.posFromIndex(atom[2])
-      var postLine = editor.getLine(postPos.line)
-      if (prePos.ch === 0 && postPos.ch === postLine.length) {
+      var prePos = fastPosFromIndex(atom[1])
+      var preLineLen = lineLengths[prePos.line] || 0
+      var postPos = fastPosFromIndex(atom[2])
+      var postLineLen = lineLengths[postPos.line] || 0
+      if (prePos.ch === 0 && postPos.ch === postLineLen) {
         for (let j = prePos.line; j <= postPos.line; j++) {
-          if (editor.getLine(j)) {
+          if (lineLengths[j] > 0) {
             authorMarks[j] = initMarkAndCheckGutter(authorMarks[j], author, atom[3])
           }
         }
       } else if (postPos.line - prePos.line >= 1) {
         var startLine = prePos.line
         var endLine = postPos.line
-        if (prePos.ch === preLine.length) {
+        if (prePos.ch === preLineLen) {
           startLine++
         } else if (prePos.ch !== 0) {
           const mark = initMarkAndCheckGutter(authorMarks[prePos.line], author, atom[3])
           var _postPos = {
             line: prePos.line,
-            ch: preLine.length
+            ch: preLineLen
           }
-          if (JSON.stringify(prePos) !== JSON.stringify(_postPos)) {
+          if (prePos.line !== _postPos.line || prePos.ch !== _postPos.ch) {
             mark.textmarkers.push({
               userid: author.userid,
               pos: [prePos, _postPos]
@@ -1871,13 +1969,13 @@ function updateAuthorshipInner () {
         }
         if (postPos.ch === 0) {
           endLine--
-        } else if (postPos.ch !== postLine.length) {
+        } else if (postPos.ch !== postLineLen) {
           const mark = initMarkAndCheckGutter(authorMarks[postPos.line], author, atom[3])
           var _prePos = {
             line: postPos.line,
             ch: 0
           }
-          if (JSON.stringify(_prePos) !== JSON.stringify(postPos)) {
+          if (_prePos.line !== postPos.line || _prePos.ch !== postPos.ch) {
             mark.textmarkers.push({
               userid: author.userid,
               pos: [_prePos, postPos]
@@ -1887,13 +1985,13 @@ function updateAuthorshipInner () {
           authorMarks[postPos.line] = mark
         }
         for (let j = startLine; j <= endLine; j++) {
-          if (editor.getLine(j)) {
+          if (lineLengths[j] > 0) {
             authorMarks[j] = initMarkAndCheckGutter(authorMarks[j], author, atom[3])
           }
         }
       } else {
         const mark = initMarkAndCheckGutter(authorMarks[prePos.line], author, atom[3])
-        if (JSON.stringify(prePos) !== JSON.stringify(postPos)) {
+        if (prePos.line !== postPos.line || prePos.ch !== postPos.ch) {
           mark.textmarkers.push({
             userid: author.userid,
             pos: [prePos, postPos]
@@ -1904,67 +2002,83 @@ function updateAuthorshipInner () {
     }
   }
   addTextMarkers = []
-  editor.eachLine(iterateLine)
-  const allTextMarks = editor.getAllMarks()
-  for (let i = 0; i < allTextMarks.length; i++) {
-    const _textMarker = allTextMarks[i]
-    const pos = _textMarker.find()
-    let found = false
-    for (let j = 0; j < addTextMarkers.length; j++) {
-      const textMarker = addTextMarkers[j]
-      const author = authors[textMarker.userid]
-      const className = 'authorship-inline-' + author.color.substr(1)
-      var obj = {
-        from: textMarker.pos[0],
-        to: textMarker.pos[1]
-      }
-      if (JSON.stringify(pos) === JSON.stringify(obj) && _textMarker.className &&
-                _textMarker.className.indexOf(className) > -1) {
-        addTextMarkers.splice(j, 1)
-        j--
-        found = true
-        break
-      }
-    }
-    if (!found && _textMarker.className && _textMarker.className.indexOf('authorship-inline') > -1) {
-      _textMarker.clear()
-    }
-  }
+  let lineNumber = 0
+  editor.eachLine(function (line) {
+    iterateLine(line, lineNumber++)
+  })
+
+  // O(M + K) text marker reconciliation via Map instead of O(M * K) JSON.stringify
+  const desiredMarkers = new Map()
   for (let i = 0; i < addTextMarkers.length; i++) {
     const textMarker = addTextMarkers[i]
     const author = authors[textMarker.userid]
-    const rgbcolor = hex2rgb(author.color)
-    const colorString = `rgba(${rgbcolor.red},${rgbcolor.green},${rgbcolor.blue},0.7)`
-    const styleString = `background-image: linear-gradient(to top, ${colorString} 1px, transparent 1px);`
-    const className = `authorship-inline-${author.color.substr(1)}`
-    const rule = `.${className} { ${styleString} }`
-    addStyleRule(rule)
-    editor.markText(textMarker.pos[0], textMarker.pos[1], {
-      className: 'authorship-inline ' + className,
-      title: author.name
-    })
+    if (!author) continue
+    const className = 'authorship-inline-' + author.color.substr(1)
+    const from = textMarker.pos[0]
+    const to = textMarker.pos[1]
+    const key = `${from.line}:${from.ch}:${to.line}:${to.ch}:${className}`
+    if (!desiredMarkers.has(key)) {
+      desiredMarkers.set(key, [])
+    }
+    desiredMarkers.get(key).push({ textMarker, author, className })
   }
+
+  const allTextMarks = editor.getAllMarks()
+  for (let i = 0; i < allTextMarks.length; i++) {
+    const _textMarker = allTextMarks[i]
+    if (!_textMarker.className || _textMarker.className.indexOf('authorship-inline') === -1) continue
+    const pos = _textMarker.find()
+    let matched = false
+    if (pos && pos.from && pos.to) {
+      const classMatch = _textMarker.className.match(/authorship-inline-\S+/)
+      if (classMatch) {
+        const key = `${pos.from.line}:${pos.from.ch}:${pos.to.line}:${pos.to.ch}:${classMatch[0]}`
+        const bucket = desiredMarkers.get(key)
+        if (bucket && bucket.length > 0) {
+          bucket.pop()
+          if (bucket.length === 0) desiredMarkers.delete(key)
+          matched = true
+        }
+      }
+    }
+    if (!matched) {
+      _textMarker.clear()
+    }
+  }
+
+  desiredMarkers.forEach(function (bucket) {
+    for (let i = 0; i < bucket.length; i++) {
+      const { textMarker, author, className } = bucket[i]
+      const rgbcolor = hex2rgb(author.color)
+      const colorString = `rgba(${rgbcolor.red},${rgbcolor.green},${rgbcolor.blue},0.7)`
+      const styleString = `background-image: linear-gradient(to top, ${colorString} 1px, transparent 1px);`
+      const rule = `.${className} { ${styleString} }`
+      addStyleRule(rule)
+      editor.markText(textMarker.pos[0], textMarker.pos[1], {
+        className: 'authorship-inline ' + className,
+        title: author.name
+      })
+    }
+  })
 }
-function iterateLine (line) {
-  const lineNumber = line.lineNo()
+function iterateLine (line, lineNumber) {
   const currMark = authorMarks[lineNumber]
   const author = currMark ? authors[currMark.gutter.userid] : null
+  const gutters = line.gutterMarkers
   if (currMark && author) {
     const className = 'authorship-gutter-' + author.color.substr(1)
-    const gutters = line.gutterMarkers
     if (!gutters || !gutters['authorship-gutters'] ||
         !gutters['authorship-gutters'].className ||
-        !gutters['authorship-gutters'].className.indexOf(className) < 0) {
+        gutters['authorship-gutters'].className.indexOf(className) < 0) {
       const styleString = `border-left: 3px solid ${author.color}; height: ${defaultTextHeight}px; margin-left: 3px;`
       const rule = `.${className} { ${styleString} }`
       addStyleRule(rule)
-      const gutter = $('<div>', {
-        class: 'authorship-gutter ' + className,
-        title: author.name
-      })
-      editor.setGutterMarker(line, 'authorship-gutters', gutter[0])
+      const gutter = document.createElement('div')
+      gutter.className = 'authorship-gutter ' + className
+      gutter.title = author.name
+      editor.setGutterMarker(line, 'authorship-gutters', gutter)
     }
-  } else {
+  } else if (gutters && gutters['authorship-gutters']) {
     editor.setGutterMarker(line, 'authorship-gutters', null)
   }
   if (currMark && currMark.textmarkers.length > 0) {
@@ -1976,22 +2090,25 @@ function iterateLine (line) {
     }
   }
 }
+ui.area.codemirror.tooltip({
+  selector: '.authorship-gutter, .authorship-inline',
+  container: '.CodeMirror-lines',
+  placement: function (tip, el) {
+    return el.classList.contains('authorship-gutter') ? 'right' : 'bottom'
+  },
+  delay: { show: 500, hide: 100 }
+})
 editorInstance.on('update', function () {
-  $('.authorship-gutter:not([data-original-title])').tooltip({
-    container: '.CodeMirror-lines',
-    placement: 'right',
-    delay: { show: 500, hide: 100 }
-  })
-  $('.authorship-inline:not([data-original-title])').tooltip({
-    container: '.CodeMirror-lines',
-    placement: 'bottom',
-    delay: { show: 500, hide: 100 }
-  })
-  // clear tooltip which described element has been removed
-  $('[id^="tooltip"]').each(function (index, element) {
-    var $ele = $(element)
-    if ($('[aria-describedby="' + $ele.attr('id') + '"]').length <= 0) $ele.remove()
-  })
+  // clear tooltip whose described element has been removed (O(1) when no tooltips open)
+  const cmLines = ui.area.codemirrorLines[0]
+  if (!cmLines) return
+  const tooltips = cmLines.getElementsByClassName('tooltip')
+  for (let i = tooltips.length - 1; i >= 0; i--) {
+    const tip = tooltips[i]
+    if (tip.id && !document.querySelector('[aria-describedby="' + tip.id + '"]')) {
+      tip.remove()
+    }
+  }
 })
 socket.on('check', function (data) {
   // console.log(data);
@@ -2516,7 +2633,7 @@ function enforceMaxLength (cm, change) {
     if (delta <= 0) {
       return false
     }
-    delta = cm.getValue().length + delta - maxLength
+    delta = editorInstance.getDocLength() + delta - maxLength
     if (delta > 0) {
       str = str.substr(0, str.length - delta)
       change.update(change.from, change.to, str.split('\n'))
@@ -2565,7 +2682,7 @@ editorInstance.on('paste', function () {
 editorInstance.on('changes', function (editor, changes) {
   const docHeightChanged = editor.doc.height !== lastDocHeight
   updateHistory()
-  var docLength = editor.getValue().length
+  var docLength = editorInstance.getDocLength()
   // workaround for big documents
   var newViewportMargin = 20
   if (docLength > 20000) {
@@ -2577,13 +2694,16 @@ editorInstance.on('changes', function (editor, changes) {
   }
   if (newViewportMargin !== viewportMargin) {
     viewportMargin = newViewportMargin
-    windowResize()
+    if (editor.getOption('viewportMargin') !== viewportMargin) {
+      editor.setOption('viewportMargin', viewportMargin)
+    }
   }
   if (docHeightChanged) {
     checkEditorScrollbar()
     checkEditorScrollOverLines()
-    // always sync edit scrolling to view if user is editing
-    if (ui.area.codemirrorScroll[0].scrollHeight > ui.area.view[0].scrollHeight && editorHasFocus()) {
+    // always sync edit scrolling to view if user is editing in split mode
+    if (appState.currentMode === modeType.both && appState.syncscroll &&
+        ui.area.codemirrorScroll[0].scrollHeight > ui.area.view[0].scrollHeight && editorHasFocus()) {
       postUpdateEvent = function () {
         syncScrollToView()
         postUpdateEvent = null
@@ -2730,16 +2850,30 @@ function restoreInfo () {
 // view actions
 function refreshView () {
   ui.area.markdown.html('')
+  lastBlocks = null
   isDirty = true
   updateViewInner()
 }
 
-var updateView = _.debounce(function () {
-  editor.operation(updateViewInner)
-}, updateViewDebounce)
+var updateView = _.debounce(updateViewInner, updateViewDebounce)
 
-var lastResult = null
+var lastBlocks = null
 var postUpdateEvent = null
+
+function splitNodesByMarker (container, markerValue, expectedCount) {
+  const groups = [[]]
+  let child = container.firstChild
+  while (child) {
+    const next = child.nextSibling
+    if (child.nodeType === 8 && child.nodeValue === markerValue) {
+      groups.push([])
+    } else {
+      groups[groups.length - 1].push(child)
+    }
+    child = next
+  }
+  return groups.length === expectedCount ? groups : null
+}
 
 function updateViewInner () {
   if (appState.currentMode === modeType.edit || !isDirty) return
@@ -2747,14 +2881,21 @@ function updateViewInner () {
   var lastMeta = md.meta
   md.meta = {}
   delete md.metaError
-  var rendered = md.render(value)
-  if (md.meta.type && md.meta.type === 'slide') {
+  var env = {}
+  var tokens = md.parse(value, env)
+  var isSlide = Boolean(md.meta.type && md.meta.type === 'slide')
+  var metaChanged = JSON.stringify(md.meta) !== JSON.stringify(lastMeta)
+  var isFullRender = true
+  var headingsOrTocChanged = true
+  var changedElements = null
+
+  if (isSlide) {
     var RevealMarkdown = require('./reveal-markdown').default
     var slideOptions = {
       separator: '^(\r\n?|\n)---(\r\n?|\n)$',
       verticalSeparator: '^(\r\n?|\n)----(\r\n?|\n)$'
     }
-    var slides = RevealMarkdown.slidify(editor.getValue(), slideOptions)
+    var slides = RevealMarkdown.slidify(value, slideOptions)
     ui.area.markdown.html(slides)
     RevealMarkdown.initialize()
     // prevent XSS
@@ -2762,40 +2903,251 @@ function updateViewInner () {
     ui.area.markdown.addClass('slides')
     appState.syncscroll = false
     checkSyncToggle()
+    lastBlocks = null
   } else {
     if (lastMeta.type && lastMeta.type === 'slide') {
-      refreshView()
+      ui.area.markdown.html('')
+      lastBlocks = null
       ui.area.markdown.removeClass('slides')
       appState.syncscroll = true
       checkSyncToggle()
     }
-    // only render again when meta changed
-    if (JSON.stringify(md.meta) !== JSON.stringify(lastMeta)) {
+    if (metaChanged) {
       parseMeta(md, ui.area.codemirror, ui.area.markdown, $('#ui-toc'), $('#ui-toc-affix'))
-      rendered = md.render(value)
+      env = {}
+      tokens = md.parse(value, env)
+      lastBlocks = null
     }
-    // prevent XSS
-    rendered = preventXSS(rendered)
-    var result = postProcess(rendered).children().toArray()
-    partialUpdate(result, lastResult, ui.area.markdown.children().toArray())
-    if (result && lastResult && result.length !== lastResult.length) { updateDataAttrs(result, ui.area.markdown.children().toArray()) }
-    lastResult = $(result).clone()
+
+    const tokenBlocks = partitionMarkdownTokens(tokens)
+    const canIncremental = !md.metaError && !hasUnbalancedHtmlBlock(tokenBlocks)
+
+    if (!canIncremental) {
+      const rendered = preventXSS(md.renderer.render(tokens, md.options, env))
+      const result = postProcess(rendered).children().toArray()
+      ui.area.markdown.html(result)
+      lastBlocks = null
+    } else {
+      const newBlocks = new Array(tokenBlocks.length)
+      const newKeys = new Array(tokenBlocks.length)
+      for (let i = 0; i < tokenBlocks.length; i++) {
+        const blockTokens = tokenBlocks[i]
+        const rawHtml = md.renderer.render(blockTokens, md.options, env)
+        const startline = getBlockStartLine(blockTokens)
+        const key = normalizeBlockKey(rawHtml, startline)
+        newKeys[i] = key
+        newBlocks[i] = {
+          key,
+          rawHtml,
+          startline,
+          hasHeading: blockHasTokenType(blockTokens, 'heading_open'),
+          hasToc: rawHtml.indexOf('class="toc"') !== -1,
+          hasCodeLinenum: rawHtml.indexOf('gutter linenumber') !== -1,
+          nodes: []
+        }
+      }
+
+      const oldBlocks = lastBlocks
+      const docEl = ui.area.markdown[0]
+      if (!oldBlocks || docEl.childNodes.length === 0) {
+        const marker = `cm-blk-${Date.now()}-${Math.random().toString(36).slice(2)}`
+        const joinedHtml = newBlocks.map(b => b.rawHtml).join(`<!--${marker}-->`)
+        const sanitized = preventXSS(joinedHtml)
+        const processed = postProcess(sanitized)
+        const groups = splitNodesByMarker(processed[0], marker, newBlocks.length)
+        const frag = document.createDocumentFragment()
+        if (groups) {
+          for (let i = 0; i < newBlocks.length; i++) {
+            newBlocks[i].nodes = groups[i]
+            for (let j = 0; j < groups[i].length; j++) {
+              frag.appendChild(groups[i][j])
+            }
+            newBlocks[i].rawHtml = null
+          }
+          docEl.textContent = ''
+          docEl.appendChild(frag)
+          lastBlocks = newBlocks
+        } else {
+          ui.area.markdown.html(processed.children().toArray())
+          lastBlocks = null
+        }
+      } else {
+        isFullRender = false
+        const oldKeys = oldBlocks.map(b => b.key)
+        const { prefix, suffix, oldChangedEnd, newChangedEnd } = computeBlockDiff(oldKeys, newKeys)
+
+        // Reuse unchanged prefix blocks and shift data-startline/data-endline if blank lines shifted them
+        for (let i = 0; i < prefix; i++) {
+          const oldBlock = oldBlocks[i]
+          const newBlock = newBlocks[i]
+          newBlock.nodes = oldBlock.nodes
+          newBlock.rawHtml = null
+          if (newBlock.startline !== null && oldBlock.startline !== null && newBlock.startline !== oldBlock.startline) {
+            const delta = newBlock.startline - oldBlock.startline
+            for (let j = 0; j < newBlock.nodes.length; j++) {
+              shiftElementDataLines(newBlock.nodes[j], delta)
+            }
+          }
+        }
+        // Reuse unchanged suffix blocks and shift data-startline/data-endline if lines moved
+        for (let s = 0; s < suffix; s++) {
+          const oldBlock = oldBlocks[oldBlocks.length - 1 - s]
+          const newBlock = newBlocks[newBlocks.length - 1 - s]
+          newBlock.nodes = oldBlock.nodes
+          newBlock.rawHtml = null
+          if (newBlock.startline !== null && oldBlock.startline !== null && newBlock.startline !== oldBlock.startline) {
+            const delta = newBlock.startline - oldBlock.startline
+            for (let j = 0; j < newBlock.nodes.length; j++) {
+              shiftElementDataLines(newBlock.nodes[j], delta)
+            }
+          }
+        }
+
+        const changedSlice = newBlocks.slice(prefix, newChangedEnd)
+
+        // Locate insertion anchor (first DOM node of the suffix, if any)
+        let anchorNode = null
+        for (let i = oldChangedEnd; i < oldBlocks.length && !anchorNode; i++) {
+          if (oldBlocks[i].nodes.length > 0) anchorNode = oldBlocks[i].nodes[0]
+        }
+
+        // Reuse unchanged blocks inside a multi-edit middle slice via key Map
+        const reusableOldByKey = new Map()
+        for (let i = prefix; i < oldChangedEnd; i++) {
+          const ob = oldBlocks[i]
+          if (!reusableOldByKey.has(ob.key)) reusableOldByKey.set(ob.key, [])
+          reusableOldByKey.get(ob.key).push(ob)
+        }
+        const reusedOldSet = new Set()
+        const blocksToRender = []
+        const middlePlan = new Array(changedSlice.length)
+        for (let i = 0; i < changedSlice.length; i++) {
+          const nb = changedSlice[i]
+          const pool = reusableOldByKey.get(nb.key)
+          if (pool && pool.length > 0) {
+            const matchedOld = pool.shift()
+            reusedOldSet.add(matchedOld)
+            nb.nodes = matchedOld.nodes
+            nb.rawHtml = null
+            if (nb.startline !== null && matchedOld.startline !== null && nb.startline !== matchedOld.startline) {
+              const delta = nb.startline - matchedOld.startline
+              for (let j = 0; j < nb.nodes.length; j++) {
+                shiftElementDataLines(nb.nodes[j], delta)
+              }
+            }
+            middlePlan[i] = { reused: true, block: nb }
+          } else {
+            middlePlan[i] = { reused: false, block: nb, renderIdx: blocksToRender.length }
+            blocksToRender.push(nb)
+          }
+        }
+
+        // Compute heading/ToC/linenumber dirty flags strictly over actually removed or added blocks
+        headingsOrTocChanged = metaChanged
+        let codeLinenumChanged = false
+        for (let i = prefix; i < oldChangedEnd; i++) {
+          if (reusedOldSet.has(oldBlocks[i])) continue
+          if (oldBlocks[i].hasHeading || oldBlocks[i].hasToc) headingsOrTocChanged = true
+          if (oldBlocks[i].hasCodeLinenum) codeLinenumChanged = true
+        }
+        for (let i = 0; i < blocksToRender.length; i++) {
+          if (blocksToRender[i].hasHeading || blocksToRender[i].hasToc) headingsOrTocChanged = true
+          if (blocksToRender[i].hasCodeLinenum) codeLinenumChanged = true
+        }
+
+        // Sanitize and parse ONLY the genuinely new/modified blocks
+        const insertedElements = []
+        let fallbackFull = false
+        let renderedGroups = null
+        if (blocksToRender.length > 0) {
+          const marker = `cm-blk-${Date.now()}-${Math.random().toString(36).slice(2)}`
+          const joinedHtml = blocksToRender.map(b => b.rawHtml).join(`<!--${marker}-->`)
+          const sanitized = preventXSS(joinedHtml)
+          const processed = postProcess(sanitized)
+          renderedGroups = splitNodesByMarker(processed[0], marker, blocksToRender.length)
+          if (!renderedGroups) {
+            fallbackFull = true
+          }
+        }
+
+        if (fallbackFull) {
+          const rendered = preventXSS(md.renderer.render(tokens, md.options, env))
+          ui.area.markdown.html(postProcess(rendered).children().toArray())
+          lastBlocks = null
+          isFullRender = true
+          headingsOrTocChanged = true
+        } else {
+          // Remove only un-reused old middle nodes
+          for (let i = prefix; i < oldChangedEnd; i++) {
+            if (reusedOldSet.has(oldBlocks[i])) continue
+            const oldNodes = oldBlocks[i].nodes
+            for (let j = 0; j < oldNodes.length; j++) {
+              if (oldNodes[j].parentNode) oldNodes[j].parentNode.removeChild(oldNodes[j])
+            }
+          }
+          // Walk backwards from anchorNode: zero DOM moves for in-order reused blocks, exact order even on swaps
+          let cursor = anchorNode
+          for (let i = middlePlan.length - 1; i >= 0; i--) {
+            const entry = middlePlan[i]
+            if (entry.reused) {
+              const nodes = entry.block.nodes
+              for (let j = nodes.length - 1; j >= 0; j--) {
+                const node = nodes[j]
+                if (node.nextSibling !== cursor) {
+                  docEl.insertBefore(node, cursor)
+                }
+                cursor = node
+              }
+            } else {
+              const group = renderedGroups[entry.renderIdx]
+              entry.block.nodes = group
+              entry.block.rawHtml = null
+              const frag = document.createDocumentFragment()
+              for (let j = 0; j < group.length; j++) {
+                const node = group[j]
+                frag.appendChild(node)
+                if (node.nodeType === 1) insertedElements.push(node)
+              }
+              if (group.length > 0) {
+                docEl.insertBefore(frag, cursor)
+                cursor = group[0]
+              }
+            }
+          }
+          if (codeLinenumChanged) {
+            updateContinueLineNumbers(ui.area.markdown)
+          }
+          lastBlocks = newBlocks
+          changedElements = insertedElements
+        }
+      }
+    }
   }
-  removeDOMEvents(ui.area.markdown)
-  finishView(ui.area.markdown)
-  autoLinkify(ui.area.markdown)
-  deduplicatedHeaderId(ui.area.markdown)
-  renderTOC(ui.area.markdown)
-  generateToc('ui-toc')
-  generateToc('ui-toc-affix')
-  autoLinkify(ui.area.markdown)
-  generateScrollspy()
-  updateScrollspy()
+
+  if (isFullRender) {
+    removeDOMEvents(ui.area.markdown)
+    finishView(ui.area.markdown)
+    autoLinkify(ui.area.markdown)
+  } else if (changedElements && changedElements.length > 0) {
+    const $changed = $(changedElements)
+    removeDOMEvents($changed)
+    finishView($changed, { skipTitle: true })
+    autoLinkify($changed)
+  }
+
+  if (isFullRender || headingsOrTocChanged) {
+    deduplicatedHeaderId(ui.area.markdown)
+    renderTOC(ui.area.markdown)
+    generateToc('ui-toc')
+    generateToc('ui-toc-affix')
+    generateScrollspy()
+    updateScrollspy()
+    updateTitleReminder()
+  }
   smoothHashScroll()
   isDirty = false
   clearMap()
   // buildMap();
-  updateTitleReminder()
   if (postUpdateEvent && typeof postUpdateEvent === 'function') { postUpdateEvent() }
 }
 
@@ -2805,156 +3157,6 @@ var updateHistory = _.debounce(updateHistoryInner, updateHistoryDebounce)
 
 function updateHistoryInner () {
   writeHistory(renderFilename(ui.area.markdown), renderTags(ui.area.markdown))
-}
-
-function updateDataAttrs (src, des) {
-  // sync data attr startline and endline
-  for (var i = 0; i < src.length; i++) {
-    copyAttribute(src[i], des[i], 'data-startline')
-    copyAttribute(src[i], des[i], 'data-endline')
-  }
-}
-
-function partialUpdate (src, tar, des) {
-  if (!src || src.length === 0 || !tar || tar.length === 0 || !des || des.length === 0) {
-    ui.area.markdown.html(src)
-    return
-  }
-  if (src.length === tar.length) { // same length
-    for (let i = 0; i < src.length; i++) {
-      copyAttribute(src[i], des[i], 'data-startline')
-      copyAttribute(src[i], des[i], 'data-endline')
-      var rawSrc = cloneAndRemoveDataAttr(src[i])
-      var rawTar = cloneAndRemoveDataAttr(tar[i])
-      if (rawSrc.outerHTML !== rawTar.outerHTML) {
-        // console.log(rawSrc);
-        // console.log(rawTar);
-        $(des[i]).replaceWith(src[i])
-      }
-    }
-  } else { // diff length
-    var start = 0
-    // find diff start position
-    for (let i = 0; i < tar.length; i++) {
-      // copyAttribute(src[i], des[i], 'data-startline');
-      // copyAttribute(src[i], des[i], 'data-endline');
-      const rawSrc = cloneAndRemoveDataAttr(src[i])
-      const rawTar = cloneAndRemoveDataAttr(tar[i])
-      if (!rawSrc || !rawTar || rawSrc.outerHTML !== rawTar.outerHTML) {
-        start = i
-        break
-      }
-    }
-    // find diff end position
-    var srcEnd = 0
-    var tarEnd = 0
-    for (let i = 0; i < src.length; i++) {
-      // copyAttribute(src[i], des[i], 'data-startline');
-      // copyAttribute(src[i], des[i], 'data-endline');
-      const rawSrc = cloneAndRemoveDataAttr(src[i])
-      const rawTar = cloneAndRemoveDataAttr(tar[i])
-      if (!rawSrc || !rawTar || rawSrc.outerHTML !== rawTar.outerHTML) {
-        start = i
-        break
-      }
-    }
-    // tar end
-    for (let i = 1; i <= tar.length + 1; i++) {
-      const srcLength = src.length
-      const tarLength = tar.length
-      // copyAttribute(src[srcLength - i], des[srcLength - i], 'data-startline');
-      // copyAttribute(src[srcLength - i], des[srcLength - i], 'data-endline');
-      const rawSrc = cloneAndRemoveDataAttr(src[srcLength - i])
-      const rawTar = cloneAndRemoveDataAttr(tar[tarLength - i])
-      if (!rawSrc || !rawTar || rawSrc.outerHTML !== rawTar.outerHTML) {
-        tarEnd = tar.length - i
-        break
-      }
-    }
-    // src end
-    for (let i = 1; i <= src.length + 1; i++) {
-      const srcLength = src.length
-      const tarLength = tar.length
-      // copyAttribute(src[srcLength - i], des[srcLength - i], 'data-startline');
-      // copyAttribute(src[srcLength - i], des[srcLength - i], 'data-endline');
-      const rawSrc = cloneAndRemoveDataAttr(src[srcLength - i])
-      const rawTar = cloneAndRemoveDataAttr(tar[tarLength - i])
-      if (!rawSrc || !rawTar || rawSrc.outerHTML !== rawTar.outerHTML) {
-        srcEnd = src.length - i
-        break
-      }
-    }
-    // check if tar end overlap tar start
-    var overlap = 0
-    for (var i = start; i >= 0; i--) {
-      var rawTarStart = cloneAndRemoveDataAttr(tar[i - 1])
-      var rawTarEnd = cloneAndRemoveDataAttr(tar[tarEnd + 1 + start - i])
-      if (rawTarStart && rawTarEnd && rawTarStart.outerHTML === rawTarEnd.outerHTML) { overlap++ } else { break }
-    }
-    if (debug) { console.log('overlap:' + overlap) }
-    // show diff content
-    if (debug) {
-      console.log('start:' + start)
-      console.log('tarEnd:' + tarEnd)
-      console.log('srcEnd:' + srcEnd)
-    }
-    tarEnd += overlap
-    srcEnd += overlap
-    var repeatAdd = (start - srcEnd) < (start - tarEnd)
-    var repeatDiff = Math.abs(srcEnd - tarEnd) - 1
-    // push new elements
-    var newElements = []
-    if (srcEnd >= start) {
-      for (let j = start; j <= srcEnd; j++) {
-        if (!src[j]) continue
-        newElements.push(src[j].outerHTML)
-      }
-    } else if (repeatAdd) {
-      for (let j = srcEnd - repeatDiff; j <= srcEnd; j++) {
-        if (!des[j]) continue
-        newElements.push(des[j].outerHTML)
-      }
-    }
-    // push remove elements
-    var removeElements = []
-    if (tarEnd >= start) {
-      for (let j = start; j <= tarEnd; j++) {
-        if (!des[j]) continue
-        removeElements.push(des[j])
-      }
-    } else if (!repeatAdd) {
-      for (let j = start; j <= start + repeatDiff; j++) {
-        if (!des[j]) continue
-        removeElements.push(des[j])
-      }
-    }
-    // add elements
-    if (debug) {
-      console.log('ADD ELEMENTS')
-      console.log(newElements.join('\n'))
-    }
-    if (des[start]) { $(newElements.join('')).insertBefore(des[start]) } else { $(newElements.join('')).insertAfter(des[start - 1]) }
-    // remove elements
-    if (debug) { console.log('REMOVE ELEMENTS') }
-    for (let j = 0; j < removeElements.length; j++) {
-      if (debug) {
-        console.log(removeElements[j].outerHTML)
-      }
-      if (removeElements[j]) { $(removeElements[j]).remove() }
-    }
-  }
-}
-
-function cloneAndRemoveDataAttr (el) {
-  if (!el) return
-  var rawEl = $(el).clone()
-  rawEl.removeAttr('data-startline data-endline')
-  rawEl.find('[data-startline]').removeAttr('data-startline data-endline')
-  return rawEl[0]
-}
-
-function copyAttribute (src, des, attr) {
-  if (src && src.getAttribute(attr) && des) { des.setAttribute(attr, src.getAttribute(attr)) }
 }
 
 if ($('.cursor-menu').length <= 0) {
@@ -3033,28 +3235,50 @@ function checkCursorMenuInner () {
   dropdown[0].style.top = top + offsetTop + 'px'
 }
 
-function checkInIndentCode () {
-  // if line starts with tab or four spaces is a code block
-  var line = editor.getLine(editor.getCursor().line)
-  var isIndentCode = ((line.substr(0, 4) === '    ') || (line.substr(0, 1) === '\t'))
-  return isIndentCode
-}
-
 var isInCode = false
+var isInContainer = false
+var isInContainerSyntax = false
+const textcompleteTriggerRe = /[:`#[{!>]/
 
-function checkInCode () {
-  isInCode = checkAbove(matchInCode) || checkInIndentCode()
-}
-
-function checkAbove (method) {
+function updateTextcompleteContext () {
   var cursor = editor.getCursor()
-  var text = []
-  for (var i = 0; i < cursor.line; i++) { // contain current line
-    text.push(editor.getLine(i))
+  var currentLine = editor.getLine(cursor.line) || ''
+  var prefix = currentLine.slice(0, cursor.ch)
+  if (!textcompleteTriggerRe.test(prefix)) {
+    isInCode = false
+    isInContainer = false
+    isInContainerSyntax = false
+    return false
   }
-  text = text.join('\n') + '\n' + editor.getLine(cursor.line).slice(0, cursor.ch)
-  // console.log(text);
-  return method(text)
+  var isIndentCode = (currentLine.substr(0, 4) === '    ') || (currentLine.substr(0, 1) === '\t')
+  isInContainerSyntax = (currentLine.substr(0, 3) === ':::')
+  var fenceCount = 0
+  var backtickCount = 0
+  var containerCount = 0
+  editor.eachLine(0, cursor.line, function (line) {
+    var text = line.text
+    if (text.indexOf('`') !== -1) {
+      var fences = text.match(/`{3,}/g)
+      if (fences) fenceCount += fences.length
+      var ticks = text.match(/`/g)
+      if (ticks) backtickCount += ticks.length
+    }
+    if (text.length >= 3 && text.charCodeAt(0) === 58 && text.charCodeAt(1) === 58 && text.charCodeAt(2) === 58) {
+      containerCount++
+    }
+  })
+  if (prefix.indexOf('`') !== -1) {
+    var prefixFences = prefix.match(/`{3,}/g)
+    if (prefixFences) fenceCount += prefixFences.length
+    var prefixTicks = prefix.match(/`/g)
+    if (prefixTicks) backtickCount += prefixTicks.length
+  }
+  if (prefix.length >= 3 && prefix.charCodeAt(0) === 58 && prefix.charCodeAt(1) === 58 && prefix.charCodeAt(2) === 58) {
+    containerCount++
+  }
+  isInCode = isIndentCode || Boolean(fenceCount % 2) || Boolean(backtickCount % 2)
+  isInContainer = !isIndentCode && Boolean(containerCount % 2)
+  return true
 }
 
 function checkBelow (method) {
@@ -3065,7 +3289,6 @@ function checkBelow (method) {
     text.push(editor.getLine(i))
   }
   text = editor.getLine(cursor.line).slice(cursor.ch) + '\n' + text.join('\n')
-  // console.log(text);
   return method(text)
 }
 
@@ -3082,19 +3305,6 @@ function matchInCode (text) {
       return false
     }
   }
-}
-
-var isInContainer = false
-var isInContainerSyntax = false
-
-function checkInContainer () {
-  isInContainer = checkAbove(matchInContainer) && !checkInIndentCode()
-}
-
-function checkInContainerSyntax () {
-  // if line starts with :::, it's in container syntax
-  var line = editor.getLine(editor.getCursor().line)
-  isInContainerSyntax = (line.substr(0, 3) === ':::')
 }
 
 function matchInContainer (text) {
@@ -3156,9 +3366,7 @@ $(editor.getInputField())
       },
       index: 1,
       context: function (text) {
-        checkInCode()
-        checkInContainer()
-        checkInContainerSyntax()
+        if (!updateTextcompleteContext()) return false
         return !isInCode && !isInContainerSyntax
       }
     },

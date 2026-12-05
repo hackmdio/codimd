@@ -1,5 +1,5 @@
 /* eslint-env browser */
-/* global CodeMirror, $, editor, Cookies */
+/* global CodeMirror, $, Cookies */
 import { options, Alignment, FormatType } from '@susisu/mte-kernel'
 import debounce from 'lodash/debounce'
 
@@ -165,6 +165,12 @@ export default class Editor {
     }
     this.eventListeners = {}
     this.config = config
+    this.docLength = 0
+    this._lastCursorText = null
+    this._lastFileText = null
+    this._lastLengthText = null
+    this._lastLengthLevel = null
+    this._lastDocMaxLength = null
 
     // define modes from mode mime
     const ignoreOverlay = {
@@ -255,13 +261,12 @@ export default class Editor {
   on (event, cb) {
     if (!this.eventListeners[event]) {
       this.eventListeners[event] = [cb]
+      this.editor.on(event, (...args) => {
+        this.eventListeners[event].forEach(listener => listener.apply(this, args))
+      })
     } else {
       this.eventListeners[event].push(cb)
     }
-
-    this.editor.on(event, (...args) => {
-      this.eventListeners[event].forEach(cb => cb.bind(this)(...args))
-    })
   }
 
   addToolBar () {
@@ -457,20 +462,35 @@ export default class Editor {
 
     var cursor = this.editor.getCursor()
     var cursorText = 'Line ' + (cursor.line + 1) + ', Column ' + (cursor.ch + 1)
-    this.statusCursor.text(cursorText)
-    var fileText = ' — ' + editor.lineCount() + ' Lines'
-    this.statusFile.text(fileText)
-    var docLength = editor.getValue().length
-    this.statusLength.text('Length ' + docLength)
-    if (docLength > (config.docmaxlength * 0.95)) {
-      this.statusLength.css('color', 'red')
-      this.statusLength.attr('title', 'You have almost reached the limit for this document.')
-    } else if (docLength > (config.docmaxlength * 0.8)) {
-      this.statusLength.css('color', 'orange')
-      this.statusLength.attr('title', 'This document is nearly full, consider splitting it or creating a new one.')
-    } else {
-      this.statusLength.css('color', 'white')
-      this.statusLength.attr('title', 'You can write up to ' + config.docmaxlength + ' characters in this document.')
+    if (cursorText !== this._lastCursorText) {
+      this.statusCursor.text(cursorText)
+      this._lastCursorText = cursorText
+    }
+    var fileText = ' — ' + this.editor.lineCount() + ' Lines'
+    if (fileText !== this._lastFileText) {
+      this.statusFile.text(fileText)
+      this._lastFileText = fileText
+    }
+    var docLength = this.docLength
+    var lengthText = 'Length ' + docLength
+    if (lengthText !== this._lastLengthText) {
+      this.statusLength.text(lengthText)
+      this._lastLengthText = lengthText
+    }
+    var level = docLength > (config.docmaxlength * 0.95)
+      ? 'red'
+      : (docLength > (config.docmaxlength * 0.8) ? 'orange' : 'white')
+    if (level !== this._lastLengthLevel || config.docmaxlength !== this._lastDocMaxLength) {
+      this._lastLengthLevel = level
+      this._lastDocMaxLength = config.docmaxlength
+      this.statusLength.css('color', level)
+      if (level === 'red') {
+        this.statusLength.attr('title', 'You have almost reached the limit for this document.')
+      } else if (level === 'orange') {
+        this.statusLength.attr('title', 'This document is nearly full, consider splitting it or creating a new one.')
+      } else {
+        this.statusLength.attr('title', 'You can write up to ' + config.docmaxlength + ' characters in this document.')
+      }
     }
   }
 
@@ -897,10 +917,31 @@ export default class Editor {
       placeholder: "← Start by entering a title here\n===\nVisit /features if you don't know what to do.\nHappy hacking :)"
     })
 
+    this.docLength = this.editor.getValue().length
+    this.editor.on('change', (cm, change) => {
+      if (change.origin === 'setValue') {
+        this.docLength = cm.getValue().length
+        return
+      }
+      let inserted = change.text.length - 1
+      for (let i = 0; i < change.text.length; i++) inserted += change.text[i].length
+      let removed = change.removed.length - 1
+      for (let i = 0; i < change.removed.length; i++) removed += change.removed[i].length
+      this.docLength += inserted - removed
+    })
+
+    this.editor.on('changes', () => {
+      this.updateStatusBar()
+    })
+
     this.spellchecker = new CodeMirrorSpellChecker(CodeMirror, this.getExistingSpellcheckLang(), this.editor)
     this.tableEditor = initTableEditor(this.editor)
 
     return this.editor
+  }
+
+  getDocLength () {
+    return this.docLength
   }
 
   getEditor () {

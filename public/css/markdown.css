@@ -222,3 +222,35 @@
 .markdown-body img {
     background-color: transparent;
 }
+
+@media screen {
+    #doc.markdown-body > p,
+    #doc.markdown-body > pre,
+    #doc.markdown-body > table,
+    #doc.markdown-body > blockquote,
+    #doc.markdown-body > ul,
+    #doc.markdown-body > ol,
+    #doc.markdown-body > dl,
+    #doc.markdown-body > details,
+    #doc.markdown-body > .alert {
+        content-visibility: auto;
+        contain-intrinsic-size: auto 48px;
+    }
+
+    #doc.markdown-body > pre,
+    #doc.markdown-body > table {
+        contain-intrinsic-size: auto 160px;
+    }
+
+    #doc.markdown-body > ul,
+    #doc.markdown-body > ol {
+        contain-intrinsic-size: auto 240px;
+    }
+}
+
+@media print {
+    #doc.markdown-body > * {
+        content-visibility: visible !important;
+        contain-intrinsic-size: none !important;
+    }
+}

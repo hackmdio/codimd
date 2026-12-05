@@ -158,9 +158,9 @@ md.use(markdownitContainer, 'spoiler', {
 window.preventSyncScrollToEdit = false
 window.preventSyncScrollToView = false
 
-const editScrollThrottle = 5
-const viewScrollThrottle = 5
-const buildMapThrottle = 100
+const editScrollThrottle = 50
+const viewScrollThrottle = 50
+const buildMapThrottle = 250
 
 let viewScrolling = false
 let editScrolling = false
@@ -182,48 +182,64 @@ export function setupSyncAreas (edit, view, markdown, _editor) {
   viewArea.on('scroll', _.throttle(syncScrollToEdit, viewScrollThrottle))
 }
 
-let scrollMap, lineHeightMap, viewTop, viewBottom
+let scrollMap, lineHeightMap, viewTop, viewBottom, cachedScrollHeight
+
+const buildMap = _.throttle(buildMapInner, buildMapThrottle)
+const rebuildMapAfterScroll = _.debounce(buildMapInner, 300)
 
 export function clearMap () {
   scrollMap = null
   lineHeightMap = null
   viewTop = null
   viewBottom = null
+  cachedScrollHeight = null
+  buildMap.cancel()
+  rebuildMapAfterScroll.cancel()
 }
 window.viewAjaxCallback = clearMap
 
-const buildMap = _.throttle(buildMapInner, buildMapThrottle)
+export function findIndexLE (arr, target) {
+  let lo = 0
+  let hi = arr.length - 1
+  let ans = 0
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    if (arr[mid] <= target) {
+      ans = mid
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  return ans
+}
 
 // Build offsets for each line (lines can be wrapped)
-// That's a bit dirty to process each line everytime, but ok for demo.
-// Optimizations are required only for big texts.
 function buildMapInner (callback) {
   if (!viewArea || !markdownArea) return
   let i, pos, a, b, acc
 
-  const offset = viewArea.scrollTop() - viewArea.offset().top
+  const viewEl = viewArea[0]
+  const viewRect = viewEl.getBoundingClientRect()
+  const offset = viewEl.scrollTop - viewRect.top
   const _scrollMap = []
   const nonEmptyList = []
   const _lineHeightMap = []
   viewTop = 0
-  viewBottom = viewArea[0].scrollHeight - viewArea.height()
+  cachedScrollHeight = viewEl.scrollHeight
+  viewBottom = cachedScrollHeight - viewEl.clientHeight
 
   acc = 0
-  const lines = editor.getValue().split('\n')
-  const lineHeight = editor.defaultTextHeight()
-  for (i = 0; i < lines.length; i++) {
-    const str = lines[i]
-
+  const lineHeight = editor.defaultTextHeight() || 1
+  editor.eachLine(line => {
     _lineHeightMap.push(acc)
-
-    if (str.length === 0) {
+    if (line.text.length === 0) {
       acc++
-      continue
+      return
     }
-
-    const h = editor.heightAtLine(i + 1) - editor.heightAtLine(i)
+    const h = typeof line.height === 'number' ? line.height : lineHeight
     acc += Math.round(h / lineHeight)
-  }
+  })
   _lineHeightMap.push(acc)
   const linesCount = acc
 
@@ -235,22 +251,21 @@ function buildMapInner (callback) {
   // make the first line go top
   _scrollMap[0] = viewTop
 
-  const parts = markdownArea.find('.part').toArray()
+  const parts = markdownArea[0].getElementsByClassName('part')
   for (i = 0; i < parts.length; i++) {
-    const $el = $(parts[i])
-    let t = $el.attr('data-startline') - 1
-    if (t === '') {
-      return
-    }
-    t = _lineHeightMap[t]
+    const el = parts[i]
+    const startAttr = el.getAttribute('data-startline')
+    if (!startAttr) continue
+    const t = _lineHeightMap[Number(startAttr) - 1]
+    if (t === undefined) continue
     if (t !== 0 && t !== nonEmptyList[nonEmptyList.length - 1]) {
       nonEmptyList.push(t)
     }
-    _scrollMap[t] = Math.round($el.offset().top + offset - 10)
+    _scrollMap[t] = Math.round(el.getBoundingClientRect().top + offset - 10)
   }
 
   nonEmptyList.push(linesCount)
-  _scrollMap[linesCount] = viewArea[0].scrollHeight
+  _scrollMap[linesCount] = cachedScrollHeight
 
   pos = 0
   for (i = 1; i < linesCount; i++) {
@@ -265,6 +280,10 @@ function buildMapInner (callback) {
   }
 
   _scrollMap[0] = 0
+  // Keep scrollMap monotonic for binary search
+  for (i = 1; i < _scrollMap.length; i++) {
+    if (_scrollMap[i] < _scrollMap[i - 1]) _scrollMap[i] = _scrollMap[i - 1]
+  }
 
   scrollMap = _scrollMap
   lineHeightMap = _lineHeightMap
@@ -292,26 +311,16 @@ export function syncScrollToEdit (event, preventAnimate) {
     return
   }
   if (editScrolling) return
+  if (Math.abs(viewArea[0].scrollHeight - cachedScrollHeight) > 500) {
+    cachedScrollHeight = viewArea[0].scrollHeight
+    rebuildMapAfterScroll()
+  }
 
   const scrollTop = viewArea[0].scrollTop
-  let lineIndex = 0
-  for (let i = 0, l = scrollMap.length; i < l; i++) {
-    if (scrollMap[i] > scrollTop) {
-      break
-    } else {
-      lineIndex = i
-    }
-  }
-  let lineNo = 0
-  let lineDiff = 0
-  for (let i = 0, l = lineHeightMap.length; i < l; i++) {
-    if (lineHeightMap[i] > lineIndex) {
-      break
-    } else {
-      lineNo = lineHeightMap[i]
-      lineDiff = lineHeightMap[i + 1] - lineNo
-    }
-  }
+  const lineIndex = findIndexLE(scrollMap, scrollTop)
+  const hIdx = findIndexLE(lineHeightMap, lineIndex)
+  const lineNo = lineHeightMap[hIdx]
+  const lineDiff = (lineHeightMap[hIdx + 1] !== undefined ? lineHeightMap[hIdx + 1] : lineNo) - lineNo
 
   let posTo = 0
   let topDiffPercent = 0
@@ -329,7 +338,8 @@ export function syncScrollToEdit (event, preventAnimate) {
     posTo += Math.ceil(posToNextDiff)
   } else {
     posTo = lineNo * textHeight
-    topDiffPercent = (scrollTop - scrollMap[lineNo]) / (scrollMap[lineNo + lineDiff] - scrollMap[lineNo])
+    const span = scrollMap[lineNo + lineDiff] - scrollMap[lineNo]
+    topDiffPercent = span > 0 ? (scrollTop - scrollMap[lineNo]) / span : 0
     posToNextDiff = textHeight * lineDiff * topDiffPercent
     posTo += Math.ceil(posToNextDiff)
   }
@@ -374,6 +384,10 @@ export function syncScrollToView (event, preventAnimate) {
     return
   }
   if (viewScrolling) return
+  if (Math.abs(viewArea[0].scrollHeight - cachedScrollHeight) > 500) {
+    cachedScrollHeight = viewArea[0].scrollHeight
+    rebuildMapAfterScroll()
+  }
 
   let posTo
   let topDiffPercent, posToNextDiff
